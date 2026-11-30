@@ -1,0 +1,192 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pulsewatch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
+      POSTGRES_DB: pulsewatch
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/docker/postgres-init.sql:/docker-entrypoint-initdb.d/10-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulsewatch -d pulsewatch"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "127.0.0.1:8025:8025"
+      - "127.0.0.1:1025:1025"
+
+  api:
+    build: ./backend
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    environment:
+      APP_ENV: development
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:?Set a random JWT_SECRET in .env}
+      REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-false}
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-local-dev-runner-token-change-me}
+      REPORTS_DIR: /var/lib/pulsewatch/reports
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+    volumes:
+      - ./backend/app:/srv/backend/app
+      - ./backend/migrations:/srv/backend/migrations
+      - ./backend/tests:/srv/backend/tests
+      - performance_reports:/var/lib/pulsewatch/reports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      report-init:
+        condition: service_completed_successfully
+
+  report-init:
+    image: alpine:3.20
+    user: "0:0"
+    command: ["sh", "-c", "chown -R 10001:10001 /reports"]
+    volumes:
+      - performance_reports:/reports
+
+  uptime-worker:
+    build: ./backend
+    command: celery -A app.tasks.celery_app:celery_app worker --loglevel=INFO --queues=uptime --concurrency=2
+    environment:
+      APP_ENV: development
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./backend/app:/srv/backend/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  performance-worker:
+    build: ./backend
+    command: celery -A app.tasks.celery_app:celery_app worker --loglevel=INFO --queues=performance --concurrency=1
+    environment:
+      APP_ENV: development
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: redis://redis:6379/0
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-local-dev-runner-token-change-me}
+      REPORTS_DIR: /var/lib/pulsewatch/reports
+    volumes:
+      - ./backend/app:/srv/backend/app
+      - performance_reports:/var/lib/pulsewatch/reports
+    networks:
+      - default
+      - runner-control
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      performance-runner:
+        condition: service_started
+      report-init:
+        condition: service_completed_successfully
+
+  notification-worker:
+    build: ./backend
+    command: celery -A app.tasks.celery_app:celery_app worker --loglevel=INFO --queues=notifications --concurrency=2
+    environment:
+      APP_ENV: development
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: redis://redis:6379/0
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_FROM: ${SMTP_FROM:-pulsewatch@localhost}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+    volumes:
+      - ./backend/app:/srv/backend/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+
+  performance-runner:
+    build: ./infra/lighthouse-runner
+    environment:
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-local-dev-runner-token-change-me}
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /home/node/.cache:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Chromium creates many short-lived helper threads; leave room for a full audit.
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+    shm_size: 512m
+    networks:
+      - runner-control
+      - runner-egress
+    depends_on:
+      - egress-proxy
+
+  egress-proxy:
+    build: ./infra/egress-proxy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    networks:
+      - runner-egress
+      - default
+
+  uptime-beat:
+    build: ./backend
+    command: celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO --pidfile=/tmp/celerybeat.pid
+    environment:
+      APP_ENV: development
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./backend/app:/srv/backend/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  performance_reports:
+
+networks:
+  runner-control:
+    internal: true
+  runner-egress:
+    internal: true

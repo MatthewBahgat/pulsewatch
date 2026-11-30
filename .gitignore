@@ -1,0 +1,36 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node and build outputs
+node_modules/
+dist/
+frontend/playwright-report/
+frontend/test-results/
+
+# Local artifacts and logs
+/artifacts/
+*.log
+reports/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Old duplicate local copies
+/README (1).md
+/env.example
